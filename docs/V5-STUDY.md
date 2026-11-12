@@ -86,10 +86,14 @@ Each of these was implemented, measured and reverted:
   transform, and this project's kernel does not. It stays out. A v5 could take
   it only with the guard pages always on for the library, which changes the API
   contract.
-- **AVX2 encoder.** The same trick applied to the encoder gives 41 -> 44 MB/s on
-  that stage, about 1.7 % of compression overall, with a second renamed object
-  and a second byte-identity argument. Not worth it today; the encoder is
-  suffix-array bound.
+- **AVX2 encoder.** Built the same way as the AVX decoder (a second copy of the
+  unit compiled with `-mavx2 -mfma`, symbols renamed, dispatched by CPUID) and
+  measured end to end: 13.2 -> 13.3 MB/s compressing the 85 MiB corpus (-l
+  fast), and 9.2 -> 8.6 MB/s with `-l max`, which is *slower*. The bytes are
+  identical, so the encoder is correct, but it gains nothing: the stage was
+  measured at 41 -> 44 MB/s in isolation earlier, and end to end that is inside
+  the noise because compression is suffix-array bound. Reverted, together with
+  the switch to `-mavx2` for the shared unit, which cost 1 % of decode.
 
 ## An external benchmark: enwik8
 

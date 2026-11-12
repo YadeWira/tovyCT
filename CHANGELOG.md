@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- An AVX2 copy of the QLFC *encoder* was built and measured: byte-identical
+  output, 13.2 -> 13.3 MB/s on the 85 MiB corpus with `-l fast` and slower with
+  `-l max`, so it stays out (the encoder is suffix-array bound). The decoder
+  keeps its AVX copy, which does pay.
+
 - **Decoding uses the whole thread budget.** The batch now shares the remainder
   of `-T` (three blocks on eight threads get 3/3/2 instead of 2/2/2) and, inside
   a block, the segment workers pull the next stream from a shared index instead

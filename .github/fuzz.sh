@@ -38,11 +38,14 @@ for f in coder/coder.cpp coder/qlfc/qlfc.cpp coder/qlfc/qlfc_model.cpp \
 done
 clang $FLAGS -c tests/fuzz_qlfc.c -o build/fuzz/qlfc/harness.o
 clang $FLAGS -DQLFC_CODER=2 -c tests/fuzz_qlfc.c -o build/fuzz/qlfc/harness_adapt.o
+clang $FLAGS -DQLFC_CODER=3 -c tests/fuzz_qlfc.c -o build/fuzz/qlfc/harness_fast.o
 CODER_OBJS=$(ls build/fuzz/qlfc/*.o | grep -v harness)
 clang++ -fsanitize=fuzzer,address,undefined $CODER_OBJS \
   build/fuzz/qlfc/harness.o -o build/fuzz/fuzz_qlfc
 clang++ -fsanitize=fuzzer,address,undefined $CODER_OBJS \
   build/fuzz/qlfc/harness_adapt.o -o build/fuzz/fuzz_qlfc_adapt
+clang++ -fsanitize=fuzzer,address,undefined $CODER_OBJS \
+  build/fuzz/qlfc/harness_fast.o -o build/fuzz/fuzz_qlfc_fast
 
 # Fresh seeds from the current format.
 rm -rf build/fuzz/corpus_qlfc
@@ -65,6 +68,14 @@ done
 for f in build/fuzz/corpus_qlfc/text-adapt.tvct build/fuzz/corpus_qlfc/zeros-adapt.tvct; do
   python3 scripts/extract_qlfc_seed.py "$f" build/fuzz/corpus_qlfc adapt >/dev/null
 done
+# Seeds for the fast decoder (format v6), with their own prefix. The streams
+# are built outside the corpus directory so the loop above does not also
+# extract them as static seeds.
+./build/tvct c /tmp/tvct-seed-text.bin /tmp/tvct-seed-text-fast.tvct -b 6 -f -s >/dev/null
+./build/tvct c /tmp/tvct-seed-zeros.bin /tmp/tvct-seed-zeros-fast.tvct -b 6 -f -s >/dev/null
+for f in /tmp/tvct-seed-text-fast.tvct /tmp/tvct-seed-zeros-fast.tvct; do
+  python3 scripts/extract_qlfc_seed.py "$f" build/fuzz/corpus_qlfc fast >/dev/null
+done
 # Inputs that found real bugs; keep them as regression seeds.
 cp tests/fixtures/qlfc-*.bin build/fuzz/corpus_qlfc/
 
@@ -74,6 +85,11 @@ cp tests/fixtures/qlfc-*.bin build/fuzz/corpus_qlfc/
 
 # Same corpus, adaptive QLFC decoder.
 ./build/fuzz/fuzz_qlfc_adapt -max_total_time="$SECS" -max_len=24000 \
+  -rss_limit_mb=4096 -jobs="$JOBS" -workers="$JOBS" -print_final_stats=1 \
+  build/fuzz/corpus_qlfc
+
+# Same corpus, the fast QLFC decoder.
+./build/fuzz/fuzz_qlfc_fast -max_total_time="$SECS" -max_len=24000 \
   -rss_limit_mb=4096 -jobs="$JOBS" -workers="$JOBS" -print_final_stats=1 \
   build/fuzz/corpus_qlfc
 
@@ -101,6 +117,9 @@ cp build/fuzz/corpus_qlfc/*.tvct build/fuzz/corpus_api/ 2>/dev/null || true
 # A segmented (v5) stream: the container fuzzer then mutates the stream count
 # and the per-stream lengths, which are new parsing surface.
 ./build/tvct c /tmp/tvct-seed-prose.txt build/fuzz/corpus_api/prose-seg.tvct -b 1 -S 2 >/dev/null
+# A fast-coder (v6) stream, segmented too: the container fuzzer then mutates
+# the version byte and the coder bits of a real v6 block.
+./build/tvct c /tmp/tvct-seed-prose.txt build/fuzz/corpus_api/prose-fastseg.tvct -b 1 -f -S 2 >/dev/null
 clang -O1 -g -fsanitize=fuzzer,address,undefined -Ibuild \
   tests/fuzz_decode.c -Lbuild -ltvct -Wl,-rpath,"$(pwd)/build" \
   -o build/fuzz/fuzz_decode

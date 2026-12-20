@@ -29,14 +29,21 @@ static size_t putvar(unsigned char *p, uint64_t v)
 
 static void put32(unsigned char *p, uint32_t v) { memcpy(p, &v, 4); }
 
-/* Format v4 stream header; returns its length. */
-static size_t header(unsigned char *p, int blocklog, int known, uint64_t total)
+/* Stream header of a given version; returns its length. */
+static size_t header_v(unsigned char *p, int version, int blocklog, int known,
+                       uint64_t total)
 {
     memcpy(p, "TVCT", 4);
-    p[4] = 4;                       /* version */
+    p[4] = (unsigned char)version;
     p[5] = (unsigned char)blocklog;
     p[6] = (unsigned char)(known ? 1 : 0);
     return known ? 7 + putvar(p + 7, total) : 7;
+}
+
+/* Format v4 stream header; returns its length. */
+static size_t header(unsigned char *p, int blocklog, int known, uint64_t total)
+{
+    return header_v(p, 4, blocklog, known, total);
 }
 
 /* Block header: orig, method, body size, crc and, for compressed methods, a
@@ -139,6 +146,31 @@ int main(void)
         }
     }
 
+    /* 6b. Coder 3 is a v6 stream's coder. In a v5 stream it is not defined,
+       and in a v6 stream the payload is still the entropy decoder's problem:
+       garbage with a valid body CRC must be an error, never a crash. */
+    {
+        static const int bad[] = { 3, 3 | 0x04, 3 | 0x08, 3 | 0x10 };
+        for (size_t k = 0; k < sizeof bad / sizeof bad[0]; k++)
+        {
+            memset(in, 0, sizeof in);
+            h = header_v(in, 5, 16, 1, 64);
+            n = h + block(in + h, 64, bad[k], 16, 0, crc32c(in + 4096, 16));
+            expect_reject("coder 3 in a v5 stream", in, n + 16);
+
+            memset(in, 0x55, sizeof in);
+            h = header_v(in, 6, 16, 1, 64);
+            n = h + block(in + h, 64, bad[k], 16, 0, crc32c(in + 4096, 16));
+            expect_reject("coder 3 with garbage in a v6 stream", in, n + 16);
+        }
+        /* The version byte itself: anything but 4, 5 and 6 is not ours. */
+        h = header_v(in, 6, 16, 1, 64);
+        in[4] = 7;
+        expect_reject("version 7", in, h);
+        in[4] = 3;
+        expect_reject("version 3", in, h);
+    }
+
     /* 7. A text block whose BWT size is not smaller than the block, and one
        whose primary index is past the BWT: rejected before any decoding. */
     {
@@ -157,6 +189,85 @@ int main(void)
         n = h + block(in + h, 64, 1 | 8, sizeof body, 0, crc32c(body, sizeof body));
         memcpy(in + n, body, sizeof body);
         expect_reject("primary past the BWT", in, n + sizeof body);
+    }
+
+    /* 7b. A sample row out of range in a real block, with the body CRC fixed
+       up to match. Every row is checked: a row the check skipped used to reach
+       the inverse BWT, which indexes the LF table with it, and with the guard
+       pages off (the default here) that was a crash, not a decode error. */
+    {
+        static unsigned char src[20000], comp[1 << 16];
+        int64_t c;
+        size_t p = 7, body, blen, rows;
+        uint64_t orig = 0, v = 0;
+        int shift = 0, method;
+        unsigned char saved[4], saved_crc[4];
+
+        for (size_t k = 0; k < sizeof src; k++)
+            src[k] = (unsigned char)('a' + (k * 7 + k / 97) % 23);
+        c = tvct_compress2(src, sizeof src, comp, sizeof comp, 1, 16, 1, 0, 0, 0);
+        if (c <= 0)
+        {
+            printf("FAIL: the sample-row block did not compress\n");
+            failures++;
+        }
+        else
+        {
+            if (comp[6] & 1)
+            {
+                while (comp[p] & 0x80) p++;
+                p++;
+            }
+            while (comp[p] & 0x80)
+            {
+                orig |= (uint64_t)(comp[p++] & 0x7F) << shift;
+                shift += 7;
+            }
+            orig |= (uint64_t)comp[p++] << shift;
+            method = comp[p++];
+            v = 0;
+            shift = 0;
+            while (comp[p] & 0x80)
+            {
+                v |= (uint64_t)(comp[p++] & 0x7F) << shift;
+                shift += 7;
+            }
+            blen = (size_t)(v | ((uint64_t)comp[p++] << shift));
+            p += 8;                       /* block crc, body crc */
+            body = p;
+            while (comp[p] & 0x80) p++;   /* primary index */
+            p++;
+            rows = p;
+            if (method != (1 | 0x04) || orig != sizeof src ||
+                blen < rows - body + 5 * 4 + 1)
+            {
+                printf("FAIL: expected one static block of %zu bytes with "
+                       "sample rows (method 0x%02x, orig %llu)\n",
+                       sizeof src, method, (unsigned long long)orig);
+                failures++;
+            }
+            else
+            {
+                memcpy(saved_crc, comp + body - 4, 4);
+                for (int r = 0; r < 5; r++)
+                {
+                    uint32_t bad = (r == 3) ? 0xFFFFFFFFu : (uint32_t)orig + 1;
+                    memcpy(saved, comp + rows + 4 * (size_t)r, 4);
+                    put32(comp + rows + 4 * (size_t)r, bad);
+                    put32(comp + body - 4, crc32c(comp + body, blen));
+                    expect_reject("sample row out of range", comp, (size_t)c);
+                    memcpy(comp + rows + 4 * (size_t)r, saved, 4);
+                    put32(comp + body - 4, crc32c(comp + body, blen));
+                }
+                /* And the untouched stream still decodes. */
+                if (decode(comp, (size_t)c, 1) != (int)sizeof src)
+                {
+                    printf("FAIL: the sample-row block stopped decoding\n");
+                    failures++;
+                }
+                memcpy(comp + body - 4, saved_crc, 4);
+            }
+        }
     }
 
     /* 8. Two stored blocks of the same size, swapped. Every CRC is still the

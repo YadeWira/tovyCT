@@ -13,7 +13,7 @@
   The format is specified in docs/FORMAT.md. In short (integers little-endian,
   varints LEB128):
 
-    stream:  "TVCT" | version 4 | block log | flags | [varint total]
+    stream:  "TVCT" | version 4, 5 or 6 | block log | flags | [varint total]
              | blocks | [0 | BLAKE3-128 of the data, when flagged]
     block:   varint orig_size | method | varint body_size | u32 crc
              | u32 body_crc (compressed methods only) | body
@@ -41,10 +41,17 @@ const
     several threads. A v5 stream says so in the version byte; the reader takes
     both. }
   CODEC_VERSION_SEGMENTED = 5;
+  { v6 adds libbsc's third QLFC coder, the "fast" one (coder 3 in the method
+    byte): one predictor per bit instead of three mixed ones. It decodes about
+    1.8x faster than the static coder for 0.35 points of ratio. A v6 stream may
+    also be segmented; a reader that does not know v6 rejects the stream at
+    the version byte. }
+  CODEC_VERSION_FAST = 6;
   DEFAULT_BLOCK_LOG = 23;
   { The coder values libbsc uses for the QLFC variants this format allows. }
   CODER_STATIC = BSC_CODER_STATIC;
   CODER_ADAPTIVE = BSC_CODER_ADAPTIVE;
+  CODER_FAST = BSC_CODER_FAST;
   SAMPLE_RATE = 4096;
   MAX_SEGMENTS = 8;         { streams per block }
   MIN_SEGMENT_SHIFT = 18;   { 256 KiB: below this a segment does not pay }
@@ -116,9 +123,10 @@ type
   TBlockJob = record
     Opts: TCodecOptions;
     Data: PByte;            { compress: the input block; decompress: the output }
+    DataCap: SizeInt;       { decompress: the size Data was guard-allocated with }
     N: Int32;               { size of Data }
-    Blk: PByte;             { compress: the serialised block; decompress: the body }
-    BlkLen, BlkCap: Int32;
+    Blk: PByte;             { compress: the serialised block; decompress: unused }
+    BlkLen, BlkCap: Int32;  { decompress: the body length, in Pay }
     Method: Int32;
     Threads: Int32;         { how many threads this block may use for itself }
     Index: LongWord;        { position in the stream; seeds the block CRC }
@@ -126,12 +134,18 @@ type
     Ok: Boolean;
     { Decode scratch. Kept across the blocks a worker handles: a guard-page
       buffer is a fresh mapping, and mapping one per block costs a page fault
-      and a kernel zero-fill for every block. }
+      and a kernel zero-fill for every block. The body is read into Pay, the
+      BWT is decoded into BwtScratch and the block is written into Data; a
+      text block whose table cannot be packed (16 MiB or more) also needs
+      TextScratch. The LF table is the exception: it is the largest buffer, so
+      it is released with the block unless this worker is the only one (see
+      DecodeBlock). }
     Pay: PByte;             PayCap: SizeInt;
     BwtScratch: PByte;      BwtCap: SizeInt;
+    LfScratch: PByte;       LfCap: SizeInt;
     TextScratch: PByte;     TextCap: SizeInt;
-    DstScratch: PByte;      DstCap: SizeInt;
     SampleScratch: PInt32;  SampleCap: SizeInt;
+    KeepLf: Boolean;        { keep the LF table between blocks }
   end;
   PBlockJob = ^TBlockJob;
 
@@ -290,7 +304,8 @@ begin
   ReadExact(Src, @Hdr[0], STREAM_HEADER_MIN);
   if (Hdr[0] <> Ord('T')) or (Hdr[1] <> Ord('V')) or (Hdr[2] <> Ord('C')) or
      (Hdr[3] <> Ord('T')) or
-     ((Hdr[4] <> CODEC_VERSION) and (Hdr[4] <> CODEC_VERSION_SEGMENTED)) then
+     ((Hdr[4] <> CODEC_VERSION) and (Hdr[4] <> CODEC_VERSION_SEGMENTED) and
+      (Hdr[4] <> CODEC_VERSION_FAST)) then
     Exit;
   Version := Hdr[4];
   BlockLog := Hdr[5];
@@ -553,17 +568,17 @@ procedure FreeScratch(var Job: TBlockJob);
 begin
   if Job.Pay <> nil then GuardFree(Job.Pay, Job.PayCap);
   if Job.BwtScratch <> nil then GuardFree(Job.BwtScratch, Job.BwtCap);
+  if Job.LfScratch <> nil then GuardFree(Job.LfScratch, Job.LfCap);
   if Job.TextScratch <> nil then GuardFree(Job.TextScratch, Job.TextCap);
-  if Job.DstScratch <> nil then GuardFree(Job.DstScratch, Job.DstCap);
   if Job.SampleScratch <> nil then GuardFree(Job.SampleScratch, Job.SampleCap);
   Job.Pay := nil; Job.PayCap := 0;
   Job.BwtScratch := nil; Job.BwtCap := 0;
+  Job.LfScratch := nil; Job.LfCap := 0;
   Job.TextScratch := nil; Job.TextCap := 0;
-  Job.DstScratch := nil; Job.DstCap := 0;
   Job.SampleScratch := nil; Job.SampleCap := 0;
 end;
 
-{ Decodes the body in Job.Blk into Job.Data (Job.N bytes). Everything that
+{ Decodes the body in Job.Pay into Job.Data (Job.N bytes). Everything that
   indexes a buffer is checked here first: this is where a corrupt stream that
   got past the body CRC ends up. }
 type
@@ -593,10 +608,12 @@ type
     Pay: PByte;
     PayLen: Int32;
     Bwt: PByte;
+    Lf: PByte;              { the LF table the inverse BWT fills }
     T, Primary: Int32;
     Samples: PInt32;
     NSamples: Int32;
-    Text: PByte;
+    Text: PByte;            { nil without the text flag; = Bwt when InPlace }
+    InPlace: Boolean;       { the inverse BWT writes its output over Bwt }
     Dst: PByte;
     N: Int32;
     Coder: Int32;
@@ -622,14 +639,18 @@ begin
   C := Ctx;
   if C^.Text <> nil then
   begin
-    kernel_bwt_inverse(C^.Bwt, C^.T, C^.Primary, C^.Samples, C^.NSamples,
-                       SAMPLE_RATE, C^.Text);
+    if C^.InPlace then
+      kernel_bwt_inverse_inplace(C^.Bwt, C^.T, C^.Primary, C^.Samples,
+                                 C^.NSamples, SAMPLE_RATE, C^.Lf)
+    else
+      kernel_bwt_inverse(C^.Bwt, C^.T, C^.Primary, C^.Samples, C^.NSamples,
+                         SAMPLE_RATE, C^.Lf, C^.Text);
     C^.Ok := tvct_text_decode(C^.Text, C^.T, C^.Dst, C^.N) = 0;
   end
   else
   begin
     kernel_bwt_inverse(C^.Bwt, C^.T, C^.Primary, C^.Samples, C^.NSamples,
-                       SAMPLE_RATE, C^.Dst);
+                       SAMPLE_RATE, C^.Lf, C^.Dst);
     C^.Ok := True;
   end;
 end;
@@ -672,15 +693,18 @@ begin
   until False;
 end;
 
-{ Decodes the body in Job.Blk into Job.Data (Job.N bytes). Everything that
+{ Decodes the body in Job.Pay into Job.Data (Job.N bytes). Everything that
   indexes a buffer is checked here first: this is where a corrupt stream that
-  got past the body CRC ends up. The payload and every output buffer end at a
-  guard page, so the stages run inside one: a fault is a failed block.
+  got past the body CRC ends up.
+
+  The body was read straight into the guarded payload buffer, and every output
+  buffer ends at a guard page, so the stages run inside one: a fault is a failed
+  block.
 
   A segmented block splits the BWT output into K independently coded streams;
   they are decoded on K threads and the inverse BWT runs on the joined
   result. }
-function DecodeBlock(var Job: TBlockJob): Boolean;
+function DecodeBody(var Job: TBlockJob): Boolean;
 var
   Pos, T, Primary, NSamples, i, PayLen, K, Total, Off, Len, SegOff: Int32;
   Workers, Next: Int32;
@@ -691,33 +715,36 @@ var
   SegLen: array[0..MAX_SEGMENTS - 1] of Int32;
   Pay: PByte;
   Samples: PInt32;
-  BwtBuf, TextBuf, Dst: PByte;
+  BwtBuf, TextBuf: PByte;
   IsText: Boolean;
 begin
   Result := False;
   Pos := 0;
   IsText := (Job.Method and METHOD_FLAG_TEXT) <> 0;
   T := Job.N;
+  Pay := Job.Pay;
+  PayLen := Job.BlkLen;
+  if Pay = nil then
+    Exit;
   if IsText then
   begin
-    if not GetVarint(Job.Blk, Job.BlkLen, Pos, 5, V) or (V < 1) or
+    if not GetVarint(Pay, PayLen, Pos, 5, V) or (V < 1) or
        (V >= QWord(Job.N)) then
       Exit;
     T := Int32(V);
   end;
-  if not GetVarint(Job.Blk, Job.BlkLen, Pos, 5, V) or (V > QWord(T)) then
+  if not GetVarint(Pay, PayLen, Pos, 5, V) or (V > QWord(T)) then
     Exit;
   Primary := Int32(V);
   NSamples := 0;
   if (Job.Method and METHOD_FLAG_SAMPLES) <> 0 then
     NSamples := (T + SAMPLE_RATE - 1) div SAMPLE_RATE;
-  if Job.BlkLen - Pos <= NSamples * 4 then   { the payload needs a byte too }
+  if PayLen - Pos <= NSamples * 4 then   { the payload needs a byte too }
     Exit;
 
   Samples := nil;
   BwtBuf := nil;
   TextBuf := nil;
-  Dst := nil;
   K := 1;
 
   if NSamples > 0 then
@@ -727,10 +754,10 @@ begin
       Exit;
     Samples := Job.SampleScratch;
     { The rows are not 4-byte aligned inside the body. }
-    Move(Job.Blk[Pos], Samples^, NSamples * 4);
+    Move(Pay[Pos], Samples^, NSamples * 4);
     Inc(Pos, NSamples * 4);
     for i := 0 to NSamples - 1 do
-      if (Samples[k] < 0) or (Samples[k] > T) then
+      if (Samples[i] < 0) or (Samples[i] > T) then
         Exit;
   end;
 
@@ -738,53 +765,61 @@ begin
     payload. Every length is checked against what is left of the body. }
   if (Job.Method and METHOD_FLAG_SEGMENTED) <> 0 then
   begin
-    if not GetVarint(Job.Blk, Job.BlkLen, Pos, 5, V) or (V < 2) or
+    if not GetVarint(Pay, PayLen, Pos, 5, V) or (V < 2) or
        (V > MAX_SEGMENTS) then
       Exit;
     K := Int32(V);
     Total := 0;
     for i := 0 to K - 1 do
     begin
-      if not GetVarint(Job.Blk, Job.BlkLen, Pos, 5, V) or (V < 1) or
-         (V > QWord(Job.BlkLen)) then
+      if not GetVarint(Pay, PayLen, Pos, 5, V) or (V < 1) or
+         (V > QWord(PayLen)) then
         Exit;
       SegLen[i] := Int32(V);
       Inc(Total, SegLen[i]);
-      if (Total < 0) or (Total > Job.BlkLen - Pos) then
+      if (Total < 0) or (Total > PayLen - Pos) then
         Exit;
     end;
-    if Total > Job.BlkLen - Pos then
+    if Total > PayLen - Pos then
       Exit;
   end;
 
-  { The payload is copied so that reads past its end fault too. }
-  PayLen := Job.BlkLen - Pos;
-  if not NeedGuard(Pointer(Job.Pay), Job.PayCap, PayLen) then
-    Exit;
-  Pay := Job.Pay;
-  Move(Job.Blk[Pos], Pay^, PayLen);
+  { Pay and PayLen now describe the payload alone. }
+  Inc(Pay, Pos);
+  Dec(PayLen, Pos);
+
   if not NeedGuard(Pointer(Job.BwtScratch), Job.BwtCap, T + 1) then
     Exit;
   BwtBuf := Job.BwtScratch;
-  if not NeedGuard(Pointer(Job.DstScratch), Job.DstCap, Job.N) then
-    Exit;
-  Dst := Job.DstScratch;
+  { A text block's inverse BWT writes its output over the BWT bytes while the
+    table is packed (T < 16 MiB): the walk then reads the table only, so the
+    BWT buffer is its own text buffer. Above that size it needs its own. }
+  Ctx.InPlace := False;
   if IsText then
   begin
-    if not NeedGuard(Pointer(Job.TextScratch), Job.TextCap, T) then
-      Exit;
-    TextBuf := Job.TextScratch;
+    if T < (1 shl 24) then
+    begin
+      TextBuf := BwtBuf;
+      Ctx.InPlace := True;
+    end
+    else
+    begin
+      if not NeedGuard(Pointer(Job.TextScratch), Job.TextCap, T) then
+        Exit;
+      TextBuf := Job.TextScratch;
+    end;
   end;
 
   Ctx.Pay := Pay;
   Ctx.PayLen := PayLen;
   Ctx.Bwt := BwtBuf;
+  Ctx.Lf := Job.LfScratch;
   Ctx.T := T;
   Ctx.Primary := Primary;
   Ctx.Samples := Samples;
   Ctx.NSamples := NSamples;
   Ctx.Text := TextBuf;
-  Ctx.Dst := Dst;
+  Ctx.Dst := Job.Data;
   Ctx.N := Job.N;
   Ctx.Coder := Job.Method and 3;
   Ctx.R := -1;
@@ -848,8 +883,33 @@ begin
       Exit;
   end;
 
-  Move(Dst^, Job.Data^, Job.N);
   Result := True;
+end;
+
+{ Decodes one block. The LF table is four bytes per BWT byte, the largest
+  buffer of the decode path, and it ends at a guard page, so a row that got
+  past the checks in DecodeBody cannot walk into the heap.
+
+  With several workers the table is released with the block: a worker would
+  otherwise hold one while it waits for the others and for the next batch, and
+  eight tables add up to more than the blocks that overlap in time need. With
+  a single worker there is nothing to wait for, the table is mapped once and
+  reused, and the peak is the same either way. }
+function DecodeBlock(var Job: TBlockJob): Boolean;
+begin
+  Result := False;
+  if not NeedGuard(Pointer(Job.LfScratch), Job.LfCap,
+                   (Int64(Job.N) + 1) * SizeOf(Int32)) then
+    Exit;
+  try
+    Result := DecodeBody(Job);
+  finally
+    if not Job.KeepLf then
+    begin
+      GuardFree(Job.LfScratch, Job.LfCap);
+      Job.LfScratch := nil; Job.LfCap := 0;
+    end;
+  end;
 end;
 
 constructor TBlockWorker.Create(AJob: PBlockJob; ACompress: Boolean);
@@ -915,7 +975,8 @@ end;
 function ValidOptions(const Opts: TCodecOptions): Boolean;
 begin
   Result := (Opts.BlockLog >= 16) and (Opts.BlockLog <= 26) and
-            ((Opts.Coder = CODER_STATIC) or (Opts.Coder = CODER_ADAPTIVE)) and
+            ((Opts.Coder = CODER_STATIC) or (Opts.Coder = CODER_ADAPTIVE) or
+             (Opts.Coder = CODER_FAST)) and
             (Opts.Text >= TEXT_OFF) and (Opts.Text <= TEXT_BEST);
 end;
 
@@ -959,7 +1020,10 @@ begin
     Known := False;
   end;
   Start := Dst.Position;
-  if Opts.Segments > 1 then
+  if Opts.Coder = CODER_FAST then
+    WriteStreamHeader(Dst, Opts.BlockLog, Total, Known, Opts.Digest,
+                      CODEC_VERSION_FAST)
+  else if Opts.Segments > 1 then
     WriteStreamHeader(Dst, Opts.BlockLog, Total, Known, Opts.Digest,
                       CODEC_VERSION_SEGMENTED)
   else
@@ -1031,8 +1095,10 @@ begin
 end;
 
 { Reads one block header and its body into Job. Returns False on anything the
-  format does not allow; a stream that ends early raises. }
-function ReadBlock(Src: TStream; var Job: TBlockJob; AllocSize, BodyCap: Int32): Boolean;
+  format does not allow; a stream that ends early raises. The body goes
+  straight into the guarded payload buffer the decoder reads from. }
+function ReadBlock(Src: TStream; var Job: TBlockJob; AllocSize, BodyCap,
+  Version: Int32): Boolean;
 var
   V: QWord;
   Hdr: array[0..7] of Byte;
@@ -1047,7 +1113,10 @@ begin
   if (Job.Method and not (3 or METHOD_FLAG_SAMPLES or METHOD_FLAG_TEXT or
                           METHOD_FLAG_SEGMENTED)) <> 0 then
     Exit;
-  if (Coder = 3) or ((Coder = METHOD_STORED) and (Job.Method <> METHOD_STORED)) then
+  { Coder 3 is a v6 stream's coder: the older versions never wrote it, so a
+    stream that says 4 or 5 and uses it is not one of ours. }
+  if ((Coder = CODER_FAST) and (Version < CODEC_VERSION_FAST)) or
+     ((Coder = METHOD_STORED) and (Job.Method <> METHOD_STORED)) then
     Exit;
   if not ReadVarint(Src, 5, V) or (V < 1) or (V > QWord(BodyCap)) then
     Exit;
@@ -1066,8 +1135,10 @@ begin
   begin
     ReadExact(Src, @Hdr[0], 8);
     Job.Crc := GetU32(@Hdr[0]);
-    ReadExact(Src, Job.Blk, Job.BlkLen);
-    Result := Crc32c(0, Job.Blk[0], Job.BlkLen) = GetU32(@Hdr[4]);
+    if not NeedGuard(Pointer(Job.Pay), Job.PayCap, Job.BlkLen) then
+      Exit;
+    ReadExact(Src, Job.Pay, Job.BlkLen);
+    Result := Crc32c(0, Job.Pay[0], Job.BlkLen) = GetU32(@Hdr[4]);
     Job.Ok := False;
   end;
 end;
@@ -1120,11 +1191,15 @@ begin
     Jobs[i].Blk := nil;
   end;
   try
+    { The decoded block is written straight into Data, so it is a guarded
+      buffer like every other the decode path writes to. The body is read into
+      Pay; nothing else is allocated up front. }
     for i := 0 to Threads - 1 do
     begin
-      Jobs[i].Data := GetMem(AllocSize);
-      Jobs[i].Blk := GetMem(BodyCap);
-      Jobs[i].BlkCap := BodyCap;
+      Jobs[i].Data := GuardAlloc(AllocSize);
+      Jobs[i].DataCap := AllocSize;
+      if Jobs[i].Data = nil then
+        Exit;
     end;
     repeat
       Count := 0;
@@ -1140,7 +1215,7 @@ begin
           Src.Seek(-1, soCurrent);
         Jobs[Count].Index := Index;
         Inc(Index);
-        if not ReadBlock(Src, Jobs[Count], AllocSize, BodyCap) then
+        if not ReadBlock(Src, Jobs[Count], AllocSize, BodyCap, Version) then
           Exit;
         { The batch is read before any of it is written: check the whole batch
           against the totals before a single byte reaches the destination. }
@@ -1166,6 +1241,7 @@ begin
           Inc(Jobs[i].Threads);
         if Jobs[i].Threads < 1 then
           Jobs[i].Threads := 1;
+        Jobs[i].KeepLf := Threads = 1;
       end;
       RunJobs(Jobs, Count, False, Skip);
       for i := 0 to Count - 1 do
@@ -1206,8 +1282,8 @@ begin
     for i := 0 to Threads - 1 do
     begin
       FreeScratch(Jobs[i]);
-      FreeMem(Jobs[i].Data);
-      FreeMem(Jobs[i].Blk);
+      if Jobs[i].Data <> nil then
+        GuardFree(Jobs[i].Data, Jobs[i].DataCap);
     end;
   end;
 end;

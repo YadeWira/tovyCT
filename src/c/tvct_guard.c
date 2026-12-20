@@ -64,7 +64,7 @@ int tvct_guard_selftest(void) { return 0; }
 #define MAP_ANONYMOUS MAP_ANON
 #endif
 
-#define GUARD_MAX 256
+#define GUARD_MAX 1024   /* threads x guarded buffers per thread */
 #define ALTSTACK_BYTES 65536
 
 static volatile sig_atomic_t g_enabled = 0;

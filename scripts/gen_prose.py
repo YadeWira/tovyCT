@@ -6,6 +6,8 @@ capitals, CRLF-free. Not repetitive, so the BWT cannot fold it away and the
 text transform is chosen, which puts its decoder on the tested path in CI
 (the CI machines have no real corpus).
 """
+import bisect
+import itertools
 import random
 import sys
 
@@ -20,10 +22,15 @@ def main():
     vocab = sorted({"".join(rng.choice(SYLLABLES) for _ in range(rng.randint(1, 4)))
                     for _ in range(6000)})
     rng.shuffle(vocab)
-    weights = [1.0 / (i + 1) for i in range(len(vocab))]
+    # The same draw random.choices(vocab, weights) makes, with the cumulative
+    # weights computed once: that call rebuilds them for every word, which
+    # costs minutes on a sample of a few tens of megabytes.
+    cum = list(itertools.accumulate(1.0 / (i + 1) for i in range(len(vocab))))
+    total = cum[-1] + 0.0
+    draw = rng.random
     out, n, start = [], 0, True
     while n < size:
-        w = rng.choices(vocab, weights)[0]
+        w = vocab[bisect.bisect(cum, draw() * total, 0, len(vocab) - 1)]
         if start:
             w = w.capitalize()
             start = False

@@ -12,6 +12,7 @@ uses
 
 var
   Failures: Integer = 0;
+  Opts: TCodecOptions;
 
 procedure Check(Cond: Boolean; const What: string);
 begin
@@ -22,7 +23,9 @@ begin
   end;
 end;
 
-procedure TestStream(const Path: string);
+{ One full stream round trip with the given options; the file names carry a
+  suffix so several variants can run on the same input. }
+procedure TestStream(const Path, Suffix: string; const Opts: TCodecOptions);
 var
   InF, MidF, OutF: TFileStream;
   Stats: TCodecStats;
@@ -31,25 +34,25 @@ var
   i: Int32;
 begin
   InF := TFileStream.Create(Path, fmOpenRead);
-  MidF := TFileStream.Create(Path + '.tvct', fmCreate);
-  Ok := CompressStream(InF, MidF, DefaultOptions, 1, Stats);
+  MidF := TFileStream.Create(Path + Suffix + '.tvct', fmCreate);
+  Ok := CompressStream(InF, MidF, Opts, 1, Stats);
   MidF.Free;
   InF.Free;
-  Check(Ok, 'stream compress');
-  WriteLn(Format('stream: %d -> %d bytes (%.2f%%)', [Stats.InBytes, Stats.OutBytes,
-    100.0 * Stats.OutBytes / Stats.InBytes]));
+  Check(Ok, 'stream compress' + Suffix);
+  WriteLn(Format('stream%s: %d -> %d bytes (%.2f%%)', [Suffix, Stats.InBytes,
+    Stats.OutBytes, 100.0 * Stats.OutBytes / Stats.InBytes]));
 
-  MidF := TFileStream.Create(Path + '.tvct', fmOpenRead);
-  OutF := TFileStream.Create(Path + '.rt', fmCreate);
+  MidF := TFileStream.Create(Path + Suffix + '.tvct', fmOpenRead);
+  OutF := TFileStream.Create(Path + Suffix + '.rt', fmCreate);
   Ok := DecompressStream(MidF, OutF, 1, Stats);
   OutF.Free;
   MidF.Free;
-  Check(Ok, 'stream decompress');
+  Check(Ok, 'stream decompress' + Suffix);
   if Ok then
   begin
     InF := TFileStream.Create(Path, fmOpenRead);
-    OutF := TFileStream.Create(Path + '.rt', fmOpenRead);
-    Check(InF.Size = OutF.Size, 'round-trip size');
+    OutF := TFileStream.Create(Path + Suffix + '.rt', fmOpenRead);
+    Check(InF.Size = OutF.Size, 'round-trip size' + Suffix);
     if InF.Size = OutF.Size then
     begin
       SetLength(A, InF.Size);
@@ -60,18 +63,28 @@ begin
         if A[i] <> B[i] then
         begin
           WriteLn(Format('first mismatch at %d: in %d out %d', [i, A[i], B[i]]));
-          Check(False, 'round-trip content');
+          Check(False, 'round-trip content' + Suffix);
           Break;
         end;
     end;
     InF.Free; OutF.Free;
   end;
+  DeleteFile(Path + Suffix + '.tvct');
+  DeleteFile(Path + Suffix + '.rt');
 end;
 
 begin
   WriteLn('codec stream test');
   if ParamCount >= 1 then
-    TestStream(ParamStr(1));
+  begin
+    TestStream(ParamStr(1), '', DefaultOptions);
+    { The fast coder (format v6), with and without the sample rows. }
+    Opts := DefaultOptions;
+    Opts.Coder := CODER_FAST;
+    TestStream(ParamStr(1), '.fast', Opts);
+    Opts.UseSamples := False;
+    TestStream(ParamStr(1), '.fast-nosamples', Opts);
+  end;
   if Failures = 0 then
     WriteLn('ALL OK')
   else

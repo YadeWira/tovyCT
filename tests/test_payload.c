@@ -97,11 +97,12 @@ int main(int argc, char **argv)
     comp = slurp(argv[1], &complen);
     orig = slurp(argv[2], &origlen);
 
-    /* Walk the blocks (format v4) and pick the first compressed one. The body
-       CRC covers the whole body, so mutations go anywhere in it. */
-    if (complen < 7 || memcmp(comp, "TVCT", 4) != 0 || comp[4] != 4)
+    /* Walk the blocks (format v4, v5 or v6) and pick the first compressed one.
+       The body CRC covers the whole body, so mutations go anywhere in it. */
+    if (complen < 7 || memcmp(comp, "TVCT", 4) != 0 ||
+        comp[4] < 4 || comp[4] > 6)
     {
-        fprintf(stderr, "%s is not a v4 stream\n", argv[1]);
+        fprintf(stderr, "%s is not a tovyCT stream\n", argv[1]);
         return 2;
     }
     off = 7;

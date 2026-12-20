@@ -13,9 +13,18 @@ unit tvct.kernels;
 
 interface
 
+{ Lf is the caller's LF table, N + 1 entries of four bytes, and nothing is
+  written without it. }
 procedure kernel_bwt_inverse(const Bwt: PByte; N, Primary: Int32;
-  const Samples: PInt32; NSamples, SampleRate: Int32; Outp: PByte); cdecl;
+  const Samples: PInt32; NSamples, SampleRate: Int32; Lf: PByte;
+  Outp: PByte); cdecl;
   external name 'tvct_bwt_inverse';
+
+{ Same, with the output written over the input: Buf is the BWT on entry and
+  the inverted block on exit. }
+procedure kernel_bwt_inverse_inplace(Buf: PByte; N, Primary: Int32;
+  const Samples: PInt32; NSamples, SampleRate: Int32; Lf: PByte); cdecl;
+  external name 'tvct_bwt_inverse_inplace';
 
 implementation
 

@@ -39,6 +39,8 @@ static int64_t roundtrip(const unsigned char *src, long n, unsigned char *dst,
         free(out);
         return -1;
     }
+    check(((const unsigned char *)dst)[4] == (coder == 3 ? 6 : 4),
+          coder == 3 ? "fast coder stream says v6" : "plain stream says v4");
     size = tvct_get_size(dst, (size_t)c);
     if (size != n)
     {
@@ -65,16 +67,17 @@ static int64_t roundtrip(const unsigned char *src, long n, unsigned char *dst,
 
 /* tvct_compress3 adds the segmented payload. A segmented block is only
    produced when the BWT is big enough to split (2 x 256 KiB), so the caller
-   passes a buffer that large; the version byte must say 5 then, and the
-   stream must round-trip with one thread and with several. */
+   passes a buffer that large; the version byte must say 5 then (6 with the
+   fast coder, which is a v6 stream whatever else it carries), and the stream
+   must round-trip with one thread and with several. */
 static int64_t roundtrip3(const unsigned char *src, long n, unsigned char *dst,
-                          size_t cap, int segments, int threads, int want_v5,
-                          const char *label)
+                          size_t cap, int coder, int segments, int threads,
+                          int want_segmented, const char *label)
 {
     unsigned char *out = malloc((size_t)n);
     int64_t c, size, d;
 
-    c = tvct_compress3(src, (size_t)n, dst, cap, threads, 0, 1, 0, 1, 0,
+    c = tvct_compress3(src, (size_t)n, dst, cap, threads, 0, coder, 0, 1, 0,
                        segments);
     if (c <= 0 || (size_t)c > cap)
     {
@@ -91,8 +94,12 @@ static int64_t roundtrip3(const unsigned char *src, long n, unsigned char *dst,
                 (long long)size, n);
         failures++;
     }
-    check(((const unsigned char *)dst)[4] == (want_v5 ? 5 : 4),
-          want_v5 ? "segmented stream says v5" : "plain stream says v4");
+    {
+        int want = coder == 3 ? 6 : (want_segmented ? 5 : 4);
+        char what[64];
+        snprintf(what, sizeof what, "%s: stream says v%d", label, want);
+        check(((const unsigned char *)dst)[4] == want, what);
+    }
     d = tvct_decompress(dst, (size_t)c, out, (size_t)n, threads);
     if (d != n || memcmp(src, out, (size_t)n) != 0)
     {
@@ -157,6 +164,35 @@ int main(int argc, char **argv)
     roundtrip(src, n, dst, cap, 1, 1, 1, 0, "static, no samples", NULL, NULL);
     roundtrip(src, n, dst, cap, 2, 1, 1, 1, "adaptive, no samples, digest",
               NULL, NULL);
+    roundtrip(src, n, dst, cap, 3, 0, 0, 0, "fast coder, text off", NULL, NULL);
+    roundtrip(src, n, dst, cap, 3, 0, 1, 0, "fast coder, text auto", NULL, NULL);
+    roundtrip(src, n, dst, cap, 3, 0, 2, 0, "fast coder, text best", NULL, NULL);
+    roundtrip(src, n, dst, cap, 3, 1, 1, 1, "fast coder, no samples, digest",
+              NULL, NULL);
+
+    /* Coder 3 is only defined in a v6 stream: the same stream with the version
+       byte lowered to 4 or 5 must be rejected, not decoded. */
+    {
+        int64_t c3 = tvct_compress2(src, (size_t)n, dst, cap, 0, 0, 3, 0, 1, 0);
+        check(c3 > 0, "fast coder compresses");
+        if (c3 > 0)
+        {
+            unsigned char *forged = malloc((size_t)c3);
+            if (forged)
+            {
+                memcpy(forged, dst, (size_t)c3);
+                check(tvct_decompress(forged, (size_t)c3, out, (size_t)n, 0) == n,
+                      "v6 stream decodes");
+                forged[4] = 5;
+                check(tvct_decompress(forged, (size_t)c3, out, (size_t)n, 0) < 0,
+                      "coder 3 in a v5 stream rejected");
+                forged[4] = 4;
+                check(tvct_decompress(forged, (size_t)c3, out, (size_t)n, 0) < 0,
+                      "coder 3 in a v4 stream rejected");
+                free(forged);
+            }
+        }
+    }
 
     /* Segmented payload (format v5). The sample is too small to split, so a
        1 MiB buffer is built from it; two streams need 256 KiB per stream. */
@@ -168,11 +204,14 @@ int main(int argc, char **argv)
             long i;
             for (i = 0; i < big_n; i++)
                 big[i] = src[i % n];
-            roundtrip3(src, n, dst, cap, 1, 0, 0, "api v4, no segments");
-            roundtrip3(big, big_n, dst, cap, 2, 1, 1, "api v5, 2 streams, 1 thread");
-            roundtrip3(big, big_n, dst, cap, 2, 4, 1, "api v5, 2 streams, 4 threads");
-            roundtrip3(big, big_n, dst, cap, 4, 4, 1, "api v5, 4 streams");
-            roundtrip3(big, big_n, dst, cap, 99, 4, 1, "api v5, clamped segments");
+            roundtrip3(src, n, dst, cap, 1, 1, 0, 0, "api v4, no segments");
+            roundtrip3(big, big_n, dst, cap, 1, 2, 1, 1, "api v5, 2 streams, 1 thread");
+            roundtrip3(big, big_n, dst, cap, 1, 2, 4, 1, "api v5, 2 streams, 4 threads");
+            roundtrip3(big, big_n, dst, cap, 1, 4, 4, 1, "api v5, 4 streams");
+            roundtrip3(big, big_n, dst, cap, 1, 99, 4, 1, "api v5, clamped segments");
+            /* The fast coder: a v6 stream, with and without segments. */
+            roundtrip3(big, big_n, dst, cap, 3, 1, 0, 0, "api v6, fast coder, no segments");
+            roundtrip3(big, big_n, dst, cap, 3, 2, 4, 1, "api v6, fast coder, 2 streams");
             free(big);
         }
     }
@@ -185,8 +224,10 @@ int main(int argc, char **argv)
           "text mode 3 rejected");
     check(tvct_compress2(src, (size_t)n, dst, cap, 0, 0, 1, 0, -1, 0) < 0,
           "negative text mode rejected");
-    check(tvct_compress2(src, (size_t)n, dst, cap, 0, 0, 3, 0, 1, 0) < 0,
-          "coder 3 rejected");
+    check(tvct_compress2(src, (size_t)n, dst, cap, 0, 0, 4, 0, 1, 0) < 0,
+          "coder 4 rejected");
+    check(tvct_compress2(src, (size_t)n, dst, cap, 0, 0, -1, 0, 1, 0) < 0,
+          "negative coder rejected");
     check(tvct_compress2(src, (size_t)n, dst, cap, 0, 0, 0, 0, 1, 0) < 0,
           "coder 0 rejected");
 

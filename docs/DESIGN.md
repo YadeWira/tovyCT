@@ -359,7 +359,107 @@ so the decoder walks eight independent chains instead of one serial one.
   becomes v5; v4 keeps its decoder. The C ABI follows the same rule: functions
   are only added.
 
-## 5. Licence hygiene
+## 5. The fast coder and the decoder's memory
+
+Two questions came back after 1.1: where the decode time goes, and what the
+decoder holds in memory. This section has the measurements and what was built
+from them. The numbers are on the 85 MB text corpus at 8 MiB blocks with the
+text transform on, unless a line says otherwise; the machine was shared with
+other jobs, so speeds are the best of several runs and memory is the peak RSS.
+
+### The entropy stage: libbsc's third coder
+
+libbsc ships three QLFC coders and tovyCT used two. The third, which libbsc
+calls *fast*, keeps one predictor per bit where the static coder mixes three.
+Measured on the BWT output of the corpus, the stage alone:
+
+| coder | ratio | decode |
+|---|---|---|
+| static | 17.26 % | 49 MB/s |
+| adaptive | 17.08 % | 19.6 MB/s |
+| fast | 17.62 % | 87 MB/s |
+
+End to end `-f` takes the corpus from 17.35 to 17.70 % and decodes at 47.4
+instead of 29.8 MB/s on one thread (119 instead of 93 on eight); it compresses
+about 14 % faster as well.
+
+A byte-wise replacement was measured too, because a static rANS or tANS model
+decodes faster than a bit-level coder: with order-1 and order-2 contexts over
+the BWT output and a decodable run-length tokenization, the best ideal is
+19.1-19.8 %, against 17.3 % for QLFC. Mixing three predictors per bit is what
+buys the ratio; no byte-wise static model reaches it. The fast QLFC coder is
+the lever that exists.
+
+It is a new version, not a new meaning inside a frozen one. v4 is frozen, and
+in v4 and v5 the method byte's coder `3` is invalid. Giving it a meaning there
+would change what those streams mean for every reader that already exists, so
+the fast coder gets version byte 6: the writer emits v6 only for `-f`, the
+reader accepts coder 3 only in a v6 stream, and a v6 stream may be segmented
+like a v5 one.
+
+### What the decoder holds
+
+Before, each worker owned, besides the guarded scratch: an output block on the
+plain heap, a body buffer on the plain heap, and an LF table that the C kernel
+allocated with `malloc` for every block. The body was read into the body
+buffer and copied into the guarded payload buffer; the inverse BWT wrote into
+a guarded scratch that was then copied into the output block; a text block also
+had a guarded text buffer.
+
+Now:
+
+- the body is read straight into the guarded payload buffer, and the body
+  buffer is gone;
+- the inverse BWT writes straight into the output block, which is guarded like
+  every other buffer the decode path writes to, and the scratch is gone;
+- a text block whose LF table is packed (`T < 2^24`) is inverted in place over
+  the BWT buffer, so the text buffer is only mapped for blocks of 16 MiB or
+  more;
+- the LF table is a guarded buffer the caller hands to the kernel, so it ends
+  at a guard page like the rest and the kernel no longer allocates;
+- `tvct t` decodes into a sink that counts bytes, so verifying a stream does
+  not hold all of its output.
+
+Peak RSS while decoding:
+
+| | before | after |
+|---|---|---|
+| `-T 1` | 107.5 MB | 58 MB |
+| `-T 8` | 443 MB | 345 MB |
+| `-T 1 -b 32` | 283 MB | 243 MB |
+| `-T 8 -b 32` | 506 MB | 466 MB |
+| `-T 8 -b 16` | 510 MB | 413 MB |
+| `tvct t -T 1` | 230 MB | 58 MB |
+
+The LF table is four bytes per BWT byte, the largest buffer of the path, and
+whether to keep it between blocks is a real trade. Three variants were built
+and measured:
+
+| | `-T 1` | `-T 8` | `-T 8 -b 32` |
+|---|---|---|---|
+| original (table `malloc`ed per block) | 107.5 MB, 29.8 MB/s | 438 MB, 93 MB/s | 505 MB |
+| new, table kept by every worker | 58.1 MB, 33.5 MB/s | 389 MB, 91 MB/s | 524 MB |
+| new, table released with the block | 57.7 MB, 28.5 MB/s | 350 MB, 91 MB/s | 457 MB |
+
+Keeping a table costs nothing at one thread (the peak is one table either
+way) and saves mapping 32 MB per block, about 5 % of decode time. With eight
+workers, keeping them costs 39 MB at 8 MiB blocks and 67 MB at 32 MiB, where
+it made the decoder use more memory than the original did. So the table is
+kept when a single worker decodes the stream and released with the block
+otherwise.
+
+### A crash in the sample-row check
+
+The check that every sample row is in range read `Samples[k]` with `k` left
+over from the segmented-payload code, where it is the stream count (1 without
+segments): it validated the second row once per block and no other row. A
+stream built on purpose with a bad row and a matching body CRC made the
+inverse BWT index its table out of bounds. With the guard pages on it was a
+decode error; through the C API, where the guard is off by default, it was a
+crash. It reads `Samples[i]` now, and the kernel clamps a row that is out of
+range to 0 as a second line of defence.
+
+## 6. Licence hygiene
 
 No code is taken from bzip3 (LGPL-3.0) or the lpaq-derived context-mixing unit
 that was only measured. The BWT comes from libsais and the entropy coder from

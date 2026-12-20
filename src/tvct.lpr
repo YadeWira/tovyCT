@@ -38,14 +38,16 @@ var
 procedure Usage;
 begin
   WriteLn('usage:');
-  WriteLn('  tvct c <input> [output] [-l fast|compact|max] [-b MB] [-T N] [-a] [-s]');
-  WriteLn('                         [-x off|auto|best] [-H]');
+  WriteLn('  tvct c <input> [output] [-l fast|compact|max] [-b MB] [-T N] [-a] [-f]');
+  WriteLn('                         [-s] [-x off|auto|best] [-H]');
   WriteLn('                                    compress (default: -l fast)');
   WriteLn('  tvct d <input> [output] [-T N]    decompress');
   WriteLn('  tvct t <input> [-T N]             verify');
   WriteLn('');
   WriteLn('  -T N: worker threads (default: one per CPU, at most 8; -T 1 for one)');
   WriteLn('  -a:   adaptive QLFC (smaller, slower; default is static)');
+  WriteLn('  -f:   fast QLFC (about 0.35 points larger, decodes and compresses');
+  WriteLn('        faster; writes format v6)');
   WriteLn('  -s:   no sample rows (smaller, slower decode; default keeps them)');
   WriteLn('  -H:   end the stream with a BLAKE3-128 digest of the whole input');
   WriteLn('  -x:   text transform: auto (default: when it removes a tenth of the');
@@ -176,16 +178,49 @@ begin
   end;
 end;
 
+type
+  { The destination of "tvct t": decoding writes every block here and nothing
+    is kept, so verifying a large stream does not hold its output in memory. }
+  TNullStream = class(TStream)
+  private
+    FPos: Int64;
+  protected
+    function Read(var Buffer; Count: LongInt): LongInt; override;
+    function Write(const Buffer; Count: LongInt): LongInt; override;
+    function Seek(const Offset: Int64; Origin: TSeekOrigin): Int64; override;
+  end;
+
+function TNullStream.Read(var Buffer; Count: LongInt): LongInt;
+begin
+  Result := 0;
+end;
+
+function TNullStream.Write(const Buffer; Count: LongInt): LongInt;
+begin
+  Inc(FPos, Count);
+  Result := Count;
+end;
+
+function TNullStream.Seek(const Offset: Int64; Origin: TSeekOrigin): Int64;
+begin
+  case Origin of
+    soBeginning: FPos := Offset;
+    soCurrent: Inc(FPos, Offset);
+    soEnd: Inc(FPos, Offset);
+  end;
+  Result := FPos;
+end;
+
 function DoTest(const InPath: string): Boolean;
 var
   Src: TFileStream;
-  Null: TMemoryStream;
+  Null: TNullStream;
   Stats: TCodecStats;
   T0: TDateTime;
 begin
   Src := TFileStream.Create(InPath, fmOpenRead or fmShareDenyWrite);
   try
-    Null := TMemoryStream.Create;
+    Null := TNullStream.Create;
     try
       T0 := Now;
       Result := DecompressStream(Src, Null, Threads, Stats);
@@ -306,6 +341,8 @@ begin
     end
     else if ParamStr(i) = '-a' then
       Coder := CODER_ADAPTIVE
+    else if ParamStr(i) = '-f' then
+      Coder := CODER_FAST
     else if ParamStr(i) = '-s' then
       NoSamples := True
     else if ParamStr(i) = '--no-guard' then

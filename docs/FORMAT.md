@@ -1,11 +1,14 @@
-# tovyCT stream format v4/v5
+# tovyCT stream format v4/v5/v6
 
 Status: **version 4 is frozen since 1.0** and every 1.0 decoder reads it. Version
 5 adds one thing: a block may split its entropy payload into K independently
-coded streams so the decoder can run them on several threads. A writer emits
-v4 unless it was asked for segments; a reader accepts both, and the blocks of a
-v5 stream are otherwise identical to v4. There is no backward compatibility
-with v1-v3; the decoder rejects any other version byte.
+coded streams so the decoder can run them on several threads. Version 6 adds
+one thing: the fast QLFC coder (coder `3` in the method byte). A writer emits
+v4 unless it was asked for segments or for the fast coder; a reader accepts all
+three, and the blocks of a v5 or v6 stream are otherwise identical to v4. A
+reader that does not know a version rejects the stream at the version byte, so
+every build before this one refuses a v6 stream. There is no backward
+compatibility with v1-v3; the decoder rejects any other version byte.
 
 Fixed-size integers are little-endian. A **varint** is unsigned LEB128: seven
 bits per byte, least significant group first, the high bit set on every byte
@@ -20,7 +23,7 @@ of threads.
 | size | field |
 |---|---|
 | 4 | magic `T V C T` |
-| 1 | version, `4` |
+| 1 | version, `4`, `5` or `6` |
 | 1 | block log: log2 of the block size, 16..26 (64 KiB..64 MiB) |
 | 1 | flags: bit 0 = total size present, bit 1 = digest at the end; other bits 0 |
 | varint | total uncompressed size, only when flag bit 0 is set (at most 9 bytes, < 2^63) |
@@ -48,10 +51,10 @@ The **method** byte:
 
 | bits | meaning |
 |---|---|
-| 0-1 | coder: `0` stored, `1` BWT + QLFC static, `2` BWT + QLFC adaptive; `3` is invalid |
+| 0-1 | coder: `0` stored, `1` BWT + QLFC static, `2` BWT + QLFC adaptive, `3` BWT + QLFC fast (**v6 streams only**; invalid in v4 and v5) |
 | 2 | sample rows present |
 | 3 | text transform applied before the BWT |
-| 4 | segmented entropy payload (v5 streams only) |
+| 4 | segmented entropy payload (v5 and v6 streams) |
 | 5-7 | 0 |
 
 A stored block (coder 0) has no flags, its body is the original bytes, its body
@@ -59,7 +62,7 @@ size equals its original size, and it has no body CRC: the block CRC already
 covers the same bytes. The encoder stores a block when the compressed body plus
 its CRC would not be smaller.
 
-### Compressed body (coders 1 and 2)
+### Compressed body (coders 1, 2 and 3)
 
 | size | field |
 |---|---|
@@ -86,10 +89,16 @@ its CRC would not be smaller.
   concurrently; the format does not say how many threads to use. Measured cost:
   0.03 points of ratio with `K = 2`, 0.10 with `K = 8` on a 16 MiB block.
 - **Payload** is the QLFC (quantized local frequency coding) stream produced by
-  libbsc's `bsc_coder_compress` with the static (coder 1) or adaptive (coder 2)
-  coder over the `T`-byte BWT. Its internal framing is libbsc's; a decoder must
-  pass the payload length and `T` to the coder so it can bound its reads and
-  writes (`bsc_coder_decompress_bounded`).
+  libbsc's `bsc_coder_compress` with the static (coder 1), adaptive (coder 2)
+  or fast (coder 3) coder over the `T`-byte BWT. Its internal framing is
+  libbsc's; a decoder must pass the payload length and `T` to the coder so it
+  can bound its reads and writes (`bsc_coder_decompress_bounded`).
+- **Fast coder (coder 3, v6).** libbsc's third QLFC variant: one predictor per
+  bit instead of the three the static coder mixes, so it decodes about 1.8x
+  faster for about 0.35 points of ratio. The payload layout is the same; only
+  the coder's parameter differs. It is allowed in v6 streams alone: a v4 or v5
+  stream that carries coder 3 is rejected, so the meaning of the method byte in
+  the frozen versions does not change.
 
 The BWT is the cyclic block transform over the `T` bytes, inverted with the
 usual LF walk and the sentinel row. Without the text flag its output is the
@@ -194,7 +203,8 @@ A decoder must fail cleanly (an error, no output) on any of these:
   block size or than the buffers the declared total allows; a body size of 0
   or larger than the block size can need;
 - an invalid method byte, a stored block with flags or with a body size
-  different from its original size;
+  different from its original size, coder 3 in a stream whose version is below
+  6;
 - a block that would take the decoded total past the declared total, or a
   stream whose decoded total does not match it;
 - a BWT size out of range, a primary index above `T`, a sample row above `T`, a
@@ -221,6 +231,12 @@ total fails, including a cut exactly at a block boundary.
 
 ## Version history
 
+- **v6**: the fast QLFC coder (method coder `3`), opt-in with `-f`. Everything
+  else is v5, and a v6 stream may be segmented. Readers that predate it reject
+  it at the version byte.
+- **v5**: a block may split its entropy payload into K independently coded QLFC
+  streams (method bit 4, `-S K`), so the entropy stage can run on several
+  threads.
 - **v4**: compact headers (varints; a 100-byte file costs 15 bytes instead of
   36), the text transform (method bit 3), the sample rows as a method flag,
   a body CRC that covers the whole body, block CRCs seeded with the block

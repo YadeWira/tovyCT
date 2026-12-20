@@ -25,9 +25,9 @@ def varint(blob, off):
 
 
 def parse(blob):
-    """Yields (method, payload) for every block of a v4 stream."""
-    if blob[:4] != b"TVCT" or blob[4] != 4:
-        raise SystemExit("not a tovyCT v4 stream")
+    """Yields (method, payload) for every block of a v4, v5 or v6 stream."""
+    if blob[:4] != b"TVCT" or not 4 <= blob[4] <= 6:
+        raise SystemExit("not a tovyCT stream")
     off = 7
     if blob[6] & 1:
         _, off = varint(blob, off)

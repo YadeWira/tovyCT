@@ -11,11 +11,14 @@ ones. Free Pascal and C, with vectorised C kernels for the hot paths. MIT.
 | CI | [![CI][ciBadge]][ciLink] |
 | Latest release | [![Release][relBadge]][relLink] |
 
-**Status: format v4 frozen, v5 optional.** Streams written by any 1.0 build
-decode with any other and the compressed bytes are identical on every supported
-platform. Version 5 only says that a block split its entropy payload into
-several independently coded streams (`-S K`); the reader takes both versions and
-a stream without it is plain v4.
+**Status: format v4 frozen, v5 and v6 optional.** Streams written by any 1.0
+build decode with any other and the compressed bytes are identical on every
+supported platform. Version 5 only says that a block split its entropy payload
+into several independently coded streams (`-S K`); version 6 only says that a
+block uses the fast QLFC coder (`-f`), which decodes and compresses faster for
+0.35 points of ratio. The reader takes all three versions, a stream written
+without either option is plain v4, and readers that predate v6 refuse a v6
+stream.
 
 ## Quick start
 

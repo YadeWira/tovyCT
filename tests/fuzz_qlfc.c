@@ -18,7 +18,7 @@
 
 #define OUTPUT_CAP (1 << 20)
 
-/* 1 = static, 2 = adaptive (build a second binary with -DQLFC_CODER=2). */
+/* 1 = static, 2 = adaptive, 3 = fast (one binary per coder: -DQLFC_CODER=N). */
 #ifndef QLFC_CODER
 #define QLFC_CODER 1
 #endif

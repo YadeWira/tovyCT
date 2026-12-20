@@ -2,6 +2,34 @@
 
 ## Unreleased
 
+- **Format v6: the fast QLFC coder** (`-f`, coder `3` in the method byte).
+  libbsc's third coder, one predictor per bit instead of the static coder's
+  three, which tovyCT did not use. On the 85 MB text corpus it costs 0.35
+  points of ratio (17.35 -> 17.70 %) and decodes 1.6x faster end to end at one
+  thread (29.8 -> 47.4 MB/s; the entropy stage alone goes from 49 to 87 MB/s);
+  it compresses about 14 % faster too. It is opt-in and has its own version
+  byte: v4 is frozen, so coder 3 is accepted only in a v6 stream, a v6 stream
+  may be segmented like a v5 one, and readers older than this refuse it. The
+  fuzzer has a third target for its decoder (`fuzz_qlfc_fast`).
+- **The decoder holds less.** The body is read straight into the guarded
+  payload buffer, the inverse BWT writes straight into the output buffer (over
+  the BWT bytes when the LF table is packed, so a text block under 16 MiB needs
+  no text buffer), and the LF table is a guarded buffer the caller hands to the
+  kernel instead of a `malloc` per block. `tvct t` decodes into a sink that
+  counts bytes instead of a memory stream. Peak memory decoding the 85 MB
+  corpus: 107.5 -> 58 MB at one thread, 443 -> 345 MB at eight, 506 -> 466 MB
+  at eight with 32 MiB blocks, and 230 -> 58 MB for `tvct t`. Decoding is not
+  slower: 29.8 -> 33.5 MB/s at one thread, the same at eight within noise.
+- **Fixed: a crafted sample row.** The check that every sample row is in range
+  read the same element for every row, so a stream built on purpose with a bad
+  row and a matching body CRC got past it and the inverse BWT indexed its LF
+  table out of bounds: a decode error with the guard pages on, a crash through
+  the C API with them off. Every row is checked now, the kernel clamps a row
+  that is out of range as well, and `tests/test_hostile.c` has the stream that
+  used to get through.
+- `scripts/gen_prose.py` builds its 46 MB sample in 4 s instead of minutes
+  (precomputed cumulative weights, the same bytes).
+
 - An AVX2 copy of the QLFC *encoder* was built and measured: byte-identical
   output, 13.2 -> 13.3 MB/s on the 85 MiB corpus with `-l fast` and slower with
   `-l max`, so it stays out (the encoder is suffix-array bound). The decoder

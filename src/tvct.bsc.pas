@@ -27,6 +27,7 @@ interface
 const
   BSC_CODER_STATIC = 1;
   BSC_CODER_ADAPTIVE = 2;
+  BSC_CODER_FAST = 3;
 
 function bsc_coder_init(features: Int32): Int32; cdecl; external name 'bsc_coder_init';
 function bsc_coder_compress(input, output: PByte; n, coder, features: Int32): Int32;

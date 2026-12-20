@@ -143,6 +143,86 @@ fi
 ./$BUILD/tvct d /tmp/tvct-sample.tvct /tmp/tvct-sample.out -T 2
 cmp /tmp/tvct-sample.txt /tmp/tvct-sample.out
 
+# Fast coder (format v6): its own coder value in the method byte. The stream
+# must say v6, round-trip with and without threads, and survive payload
+# mutations like the other two coders.
+./$BUILD/tvct c /tmp/tvct-sample.txt /tmp/tvct-sample-fast.tvct -b 1 -f -T 1
+./$BUILD/tvct i /tmp/tvct-sample-fast.tvct | grep -q 'v6' || {
+  echo "FAIL: a fast-coder stream is not marked v6" >&2
+  exit 1
+}
+./$BUILD/tvct t /tmp/tvct-sample-fast.tvct
+./$BUILD/tvct d /tmp/tvct-sample-fast.tvct /tmp/tvct-sample-fast.out -T 2
+cmp /tmp/tvct-sample.txt /tmp/tvct-sample-fast.out
+if [ -x "$BUILD/test_payload" ]; then
+  ./$BUILD/test_payload /tmp/tvct-sample-fast.tvct /tmp/tvct-sample.txt
+fi
+./$BUILD/tvct c /tmp/tvct-prose.txt /tmp/tvct-prose-fast.tvct -b 1 -f -T 2
+./$BUILD/tvct d /tmp/tvct-prose-fast.tvct /tmp/tvct-prose-fast.out -T 3
+cmp /tmp/tvct-prose.txt /tmp/tvct-prose-fast.out
+if [ -x "$BUILD/test_payload" ]; then
+  ./$BUILD/test_payload /tmp/tvct-prose-fast.tvct /tmp/tvct-prose.txt
+fi
+# A v6 stream may also be segmented, and may carry the digest.
+./$BUILD/tvct c /tmp/tvct-prose.txt /tmp/tvct-prose-fastseg.tvct -b 1 -f -S 2 -T 2
+./$BUILD/tvct i /tmp/tvct-prose-fastseg.tvct | grep -q 'v6'
+./$BUILD/tvct d /tmp/tvct-prose-fastseg.tvct /tmp/tvct-prose-fastseg.out -T 4
+cmp /tmp/tvct-prose.txt /tmp/tvct-prose-fastseg.out
+./$BUILD/tvct d /tmp/tvct-prose-fastseg.tvct /tmp/tvct-prose-fastseg2.out -T 1
+cmp /tmp/tvct-prose.txt /tmp/tvct-prose-fastseg2.out
+./$BUILD/tvct c /tmp/tvct-prose.txt /tmp/tvct-prose-fasth.tvct -b 1 -f -s -H -T 2
+./$BUILD/tvct i /tmp/tvct-prose-fasth.tvct | grep -q BLAKE3
+./$BUILD/tvct d /tmp/tvct-prose-fasth.tvct /tmp/tvct-prose-fasth.out -T 3
+cmp /tmp/tvct-prose.txt /tmp/tvct-prose-fasth.out
+
+# A block of 16 MiB or more cannot pack the BWT byte into its LF entry, so
+# the inverse BWT keeps a separate output buffer: one text block and one plain
+# block that take that path must round-trip.
+# (The transform takes about 60 % of such a sample, so one 64 MiB block of
+# 46 MB leaves an 18 MB BWT.)
+python3 scripts/gen_prose.py 46000000 > /tmp/tvct-prose-big.txt
+./$BUILD/tvct c /tmp/tvct-prose-big.txt /tmp/tvct-prose-big.tvct -b 64 -T 1 | tee /tmp/tvct-prose-big.log
+if ! grep -q ' 1 text)' /tmp/tvct-prose-big.log; then
+  echo "FAIL: the large prose sample produced no text block" >&2
+  exit 1
+fi
+bwt_size=$(python3 - <<'PY'
+b = open('/tmp/tvct-prose-big.tvct', 'rb').read()
+o = 7
+if b[6] & 1:
+    while b[o] & 0x80:
+        o += 1
+    o += 1
+def varint(o):
+    v = s = 0
+    while True:
+        x = b[o]
+        o += 1
+        v |= (x & 0x7F) << s
+        if not x & 0x80:
+            return v, o
+        s += 7
+orig, o = varint(o)
+method = b[o]
+o += 1
+body, o = varint(o)
+o += 8
+t = orig
+if method & 8:
+    t, o = varint(o)
+print(t)
+PY
+)
+if [ "$bwt_size" -lt 16777216 ]; then
+  echo "FAIL: the text block is only $bwt_size bytes; the unpacked path was not taken" >&2
+  exit 1
+fi
+./$BUILD/tvct d /tmp/tvct-prose-big.tvct /tmp/tvct-prose-big.out -T 1
+cmp /tmp/tvct-prose-big.txt /tmp/tvct-prose-big.out
+./$BUILD/tvct c /tmp/tvct-prose-big.txt /tmp/tvct-prose-bigraw.tvct -b 64 -x off -T 1
+./$BUILD/tvct d /tmp/tvct-prose-bigraw.tvct /tmp/tvct-prose-bigraw.out -T 1
+cmp /tmp/tvct-prose-big.txt /tmp/tvct-prose-bigraw.out
+
 # One line with both hashes: the source sample (no text transform) and the
 # prose sample (text transform, three blocks). CI compares the line across
 # platforms, so both pipelines must give the same bytes everywhere.

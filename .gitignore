@@ -33,3 +33,4 @@ fuzz-*.log
 
 # aim account credential (never commit)
 credenciales.md
+handoff.md

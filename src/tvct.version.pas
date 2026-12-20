@@ -12,7 +12,7 @@ unit tvct.version;
 interface
 
 const
-  TVCT_VERSION = '1.1.0';
+  TVCT_VERSION = '1.2.0';
   TVCT_VERSION_DETAIL = 'tovyCT ' + TVCT_VERSION + ' (format v4/v5/v6)';
 
 implementation

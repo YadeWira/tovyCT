@@ -1,7 +1,14 @@
 # Changelog
 
-## Unreleased
+## 1.2.0 — 2026-12-20
 
+- **The command line no longer fails quietly.** `tvct d` on a file that is
+  not a stream, or on a corrupt one, said nothing and exited 1; it now says
+  which of the two it is. `tvct i` on a file that is not a stream printed the
+  error and exited 0. `tvct -h` and `tvct --help` showed the help and exited
+  1. `-b` took anything (1000, 6, 0, "abc") and fell back to 8 MiB in
+  silence; it now takes 1, 2, 4, 8, 16, 32 or 64 (MiB), or auto, and rejects
+  the rest with a message. Found by testillo on the release candidate.
 - **Format v6: the fast QLFC coder** (`-f`, coder `3` in the method byte).
   libbsc's third coder, one predictor per bit instead of the static coder's
   three, which tovyCT did not use. On the 85 MB text corpus it costs 0.35

@@ -53,13 +53,13 @@ mkdir -p build/fuzz/corpus_qlfc
 printf 'hello tovyCT, a small deterministic payload for the fuzzer\n' > /tmp/tvct-seed.txt
 ./build/tvct c /tmp/tvct-seed.txt build/fuzz/corpus_qlfc/small.tvct -b 1 >/dev/null
 head -c 65536 /dev/zero > /tmp/tvct-seed-zeros.bin
-./build/tvct c /tmp/tvct-seed-zeros.bin build/fuzz/corpus_qlfc/zeros.tvct -b 6 >/dev/null
+./build/tvct c /tmp/tvct-seed-zeros.bin build/fuzz/corpus_qlfc/zeros.tvct -b 1 >/dev/null
 yes 'the quick brown fox jumps over the lazy dog' | head -c 65536 > /tmp/tvct-seed-text.bin
-./build/tvct c /tmp/tvct-seed-text.bin build/fuzz/corpus_qlfc/text.tvct -b 6 >/dev/null
-./build/tvct c /tmp/tvct-seed-text.bin build/fuzz/corpus_qlfc/text-adapt.tvct -b 6 -a -s >/dev/null
+./build/tvct c /tmp/tvct-seed-text.bin build/fuzz/corpus_qlfc/text.tvct -b 1 >/dev/null
+./build/tvct c /tmp/tvct-seed-text.bin build/fuzz/corpus_qlfc/text-adapt.tvct -b 1 -a -s >/dev/null
 python3 scripts/gen_prose.py 300000 > /tmp/tvct-seed-prose.txt
 ./build/tvct c /tmp/tvct-seed-prose.txt build/fuzz/corpus_qlfc/prose.tvct -b 1 >/dev/null
-./build/tvct c /tmp/tvct-seed-zeros.bin build/fuzz/corpus_qlfc/zeros-adapt.tvct -b 6 -a -s >/dev/null
+./build/tvct c /tmp/tvct-seed-zeros.bin build/fuzz/corpus_qlfc/zeros-adapt.tvct -b 1 -a -s >/dev/null
 for f in build/fuzz/corpus_qlfc/*.tvct; do
   python3 scripts/extract_qlfc_seed.py "$f" build/fuzz/corpus_qlfc >/dev/null
 done
@@ -71,8 +71,8 @@ done
 # Seeds for the fast decoder (format v6), with their own prefix. The streams
 # are built outside the corpus directory so the loop above does not also
 # extract them as static seeds.
-./build/tvct c /tmp/tvct-seed-text.bin /tmp/tvct-seed-text-fast.tvct -b 6 -f -s >/dev/null
-./build/tvct c /tmp/tvct-seed-zeros.bin /tmp/tvct-seed-zeros-fast.tvct -b 6 -f -s >/dev/null
+./build/tvct c /tmp/tvct-seed-text.bin /tmp/tvct-seed-text-fast.tvct -b 1 -f -s >/dev/null
+./build/tvct c /tmp/tvct-seed-zeros.bin /tmp/tvct-seed-zeros-fast.tvct -b 1 -f -s >/dev/null
 for f in /tmp/tvct-seed-text-fast.tvct /tmp/tvct-seed-zeros-fast.tvct; do
   python3 scripts/extract_qlfc_seed.py "$f" build/fuzz/corpus_qlfc fast >/dev/null
 done

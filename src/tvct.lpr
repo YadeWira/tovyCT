@@ -55,6 +55,7 @@ begin
   WriteLn('  -S K:       split every block into K independently coded streams (2..8)');
   WriteLn('              so the decoder can run them on K threads; costs about');
   WriteLn('              0.04 points of ratio with two streams');
+  WriteLn('  -b MB:      block size in MiB: 1, 2, 4, 8, 16, 32 or 64 (default 8)');
   WriteLn('  -b auto:    size the blocks from the input and the threads, so that');
   WriteLn('              every worker gets one (trades ratio for speed on medium');
   WriteLn('              files; the preset sets the cap)');
@@ -64,6 +65,7 @@ begin
   WriteLn('              (32 MiB when the input fits in a single block)');
   WriteLn('  tvct i <input>                    show header');
   WriteLn('  tvct --version                    print the version');
+  WriteLn('  tvct -h, --help                   show this help');
   WriteLn('  --no-guard                        do not use guard pages when decoding');
 end;
 
@@ -143,15 +145,29 @@ begin
   end;
 end;
 
+{ True when the stream starts with the magic; the position is restored. }
+function LooksLikeStream(Src: TStream): Boolean;
+var
+  Magic: array[0..3] of Byte;
+begin
+  Result := (Src.Size >= 4) and (Src.Read(Magic, 4) = 4) and
+            (Magic[0] = Ord('T')) and (Magic[1] = Ord('V')) and
+            (Magic[2] = Ord('C')) and (Magic[3] = Ord('T'));
+  Src.Position := 0;
+end;
+
 function DoDecompress(const InPath, OutPath: string): Boolean;
 var
   Src, Dst: TFileStream;
   Stats: TCodecStats;
   T0: TDateTime;
+  IsStream, Raised: Boolean;
 begin
   Result := False;
+  Raised := False;
   Src := TFileStream.Create(InPath, fmOpenRead or fmShareDenyWrite);
   try
+    IsStream := LooksLikeStream(Src);
     Dst := TFileStream.Create(OutPath, fmCreate);
     try
       T0 := Now;
@@ -162,10 +178,23 @@ begin
         begin
           WriteLn(StdErr, 'error: ', E.Message);
           Result := False;
+          Raised := True;
         end;
       end;
-      if Result and not Quiet then
-        Report('decompressed', Stats, Elapsed(T0), Stats.OutBytes);
+      { A decode that fails without an exception says why: silence would
+        leave a script with an exit code and no explanation. }
+      if Result then
+      begin
+        if not Quiet then
+          Report('decompressed', Stats, Elapsed(T0), Stats.OutBytes);
+      end
+      else if not Raised then
+      begin
+        if IsStream then
+          WriteLn(StdErr, 'corrupt stream')
+        else
+          WriteLn(StdErr, 'not a tovyCT stream');
+      end;
     finally
       Dst.Free;
     end;
@@ -217,9 +246,11 @@ var
   Null: TNullStream;
   Stats: TCodecStats;
   T0: TDateTime;
+  IsStream: Boolean;
 begin
   Src := TFileStream.Create(InPath, fmOpenRead or fmShareDenyWrite);
   try
+    IsStream := LooksLikeStream(Src);
     Null := TNullStream.Create;
     try
       T0 := Now;
@@ -227,8 +258,10 @@ begin
       if Result then
         WriteLn(Format('ok: %d blocks, %s, %.1f MB/s', [Stats.Blocks,
           HumanBytes(Stats.OutBytes), (Stats.OutBytes / 1e6) / Elapsed(T0)]))
+      else if IsStream then
+        WriteLn(StdErr, 'corrupt stream')
       else
-        WriteLn(StdErr, 'corrupt stream');
+        WriteLn(StdErr, 'not a tovyCT stream');
     except
       on E: Exception do
       begin
@@ -242,7 +275,7 @@ begin
   end;
 end;
 
-procedure DoInfo(const InPath: string);
+function DoInfo(const InPath: string): Boolean;
 var
   F: TFileStream;
   BlockLog, Version: Int32;
@@ -259,8 +292,9 @@ begin
     if not Ok then
     begin
       WriteLn(StdErr, 'not a tovyCT stream');
-      Exit;
+      Exit(False);
     end;
+    Result := True;
     WriteLn('format:    tovyCT v', Version);
     WriteLn('block:     ', HumanBytes(Int64(1) shl BlockLog));
     if Known then
@@ -310,6 +344,14 @@ begin
     end;
     WriteLn('guard pages: the fault was not caught');
     Halt(1);
+  end;
+
+  { Asking for the help is not an error. }
+  if (ParamCount >= 1) and
+     ((ParamStr(1) = '--help') or (ParamStr(1) = '-h')) then
+  begin
+    Usage;
+    Halt(0);
   end;
 
   { Decoding runs untrusted streams in this process, so the sandbox is on
@@ -410,12 +452,19 @@ begin
         Inc(i);
         Continue;
       end;
-      MB := StrToIntDef(ParamStr(i), 8);
-      if (MB < 1) or (MB > 64) then
-        MB := 8;
-      BlockLog := 20 + Int32(Round(Ln(MB) / Ln(2)));
-      if (1 shl BlockLog) <> MB * 1024 * 1024 then
-        BlockLog := 23;
+      { The block size is a power of two from 1 to 64 MiB. Anything else is
+        an error: a silent fallback to 8 MiB would compress a file with a
+        block size the caller did not ask for. }
+      MB := StrToIntDef(ParamStr(i), 0);
+      if not (MB in [1, 2, 4, 8, 16, 32, 64]) then
+      begin
+        WriteLn(StdErr,
+          'error: -b takes 1, 2, 4, 8, 16, 32 or 64 (MiB), or auto');
+        Halt(1);
+      end;
+      BlockLog := 20;
+      while (1 shl BlockLog) < MB * 1024 * 1024 do
+        Inc(BlockLog);
       BlockLogSet := True;
     end
     else if OutPath = '' then
@@ -500,7 +549,7 @@ begin
     't':
       Halt(Ord(not DoTest(InPath)));
     'i':
-      DoInfo(InPath);
+      Halt(Ord(not DoInfo(InPath)));
     else
       begin
         Usage;

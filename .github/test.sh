@@ -17,6 +17,42 @@ BUILD=${TVCT_BUILD:-build}
   exit 1
 }
 
+# The command line's contract: asking for the help succeeds, a decode that
+# fails says why, "tvct i" on something that is not a stream fails, and a
+# block size out of range is an error instead of a silent default.
+./$BUILD/tvct --help >/dev/null || {
+  echo "FAIL: --help exits non-zero" >&2
+  exit 1
+}
+./$BUILD/tvct -h >/dev/null || {
+  echo "FAIL: -h exits non-zero" >&2
+  exit 1
+}
+printf 'this is not a tovyCT stream' > /tmp/tvct-notstream.bin
+if ./$BUILD/tvct i /tmp/tvct-notstream.bin 2>/dev/null; then
+  echo "FAIL: tvct i accepted a file that is not a stream" >&2
+  exit 1
+fi
+if ./$BUILD/tvct d /tmp/tvct-notstream.bin /tmp/tvct-notstream.out \
+     2>/tmp/tvct-notstream.err; then
+  echo "FAIL: tvct d accepted a file that is not a stream" >&2
+  exit 1
+fi
+if [ ! -s /tmp/tvct-notstream.err ]; then
+  echo "FAIL: tvct d failed without saying why" >&2
+  exit 1
+fi
+if ./$BUILD/tvct c /tmp/tvct-notstream.bin /tmp/tvct-notstream.tvct -b 1000 \
+     2>/dev/null; then
+  echo "FAIL: -b 1000 was accepted" >&2
+  exit 1
+fi
+if ./$BUILD/tvct c /tmp/tvct-notstream.bin /tmp/tvct-notstream.tvct -b 6 \
+     2>/dev/null; then
+  echo "FAIL: -b 6 was accepted" >&2
+  exit 1
+fi
+
 # Deterministic sample: every file under src/, sorted by byte order.
 find src -type f -print | LC_ALL=C sort | xargs cat > /tmp/tvct-sample.txt
 

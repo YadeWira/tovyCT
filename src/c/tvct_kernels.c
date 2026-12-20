@@ -8,8 +8,8 @@
  * engine eight loads in flight where the straightforward walk has one.
  *
  * The LF table is the caller's: it is the one large buffer of the decode path
- * (4 bytes per BWT byte), and the caller keeps it between blocks, behind a
- * guard page, instead of the kernel asking the allocator for it every time.
+ * (4 bytes per BWT byte), and the caller decides how long to keep it (behind a
+ * guard page) instead of the kernel asking the allocator for it every time.
  */
 #include <stdint.h>
 #include <stdlib.h>

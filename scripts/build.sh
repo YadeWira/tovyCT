@@ -265,6 +265,9 @@ if { [ "$TARGET" = host ] || [ "$TARGET" = linux-x86 ]; } && command -v cc >/dev
        -o "$OUT/$(basename "$t" .c)"
   done
   $CC $TFLAGS tests/test_text.c src/c/tvct_text.c -o "$OUT/test_text"
+  # The inverse BWT kernel against real BWTs, which come from libsais.
+  $CC $TFLAGS -Ithird_party/libsais tests/test_kernels.c src/c/tvct_kernels.c \
+      third_party/libsais/libsais.c -o "$OUT/test_kernels"
 fi
 
 echo "built in $OUT"

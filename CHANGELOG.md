@@ -5,9 +5,10 @@
 - **Format v6: the fast QLFC coder** (`-f`, coder `3` in the method byte).
   libbsc's third coder, one predictor per bit instead of the static coder's
   three, which tovyCT did not use. On the 85 MB text corpus it costs 0.35
-  points of ratio (17.35 -> 17.70 %) and decodes 1.6x faster end to end at one
-  thread (29.8 -> 47.4 MB/s; the entropy stage alone goes from 49 to 87 MB/s);
-  it compresses about 14 % faster too. It is opt-in and has its own version
+  points of ratio (17.35 -> 17.70 %) and decodes 1.35-1.6x faster end to end
+  at one thread and 1.15-1.3x at eight (the entropy stage alone goes from 49
+  to 87 MB/s); it compresses about 14 % faster too. It is opt-in and has its
+  own version
   byte: v4 is frozen, so coder 3 is accepted only in a v6 stream, a v6 stream
   may be segmented like a v5 one, and readers older than this refuse it. The
   fuzzer has a third target for its decoder (`fuzz_qlfc_fast`).
@@ -19,7 +20,13 @@
   counts bytes instead of a memory stream. Peak memory decoding the 85 MB
   corpus: 107.5 -> 58 MB at one thread, 443 -> 345 MB at eight, 506 -> 466 MB
   at eight with 32 MiB blocks, and 230 -> 58 MB for `tvct t`. Decoding is not
-  slower: 29.8 -> 33.5 MB/s at one thread, the same at eight within noise.
+  slower: 26.4 -> 27.1 MB/s at one thread and 89.2 -> 90.8 at eight (medians
+  of interleaved runs on a busy machine; 29.8 -> 33.5 on a quiet one).
+- **`tests/test_kernels.c`**: the inverse BWT kernel on real BWTs, both entry
+  points, with and without sample rows, at sizes around the chunk size and
+  around the 16 MiB packed-table limit, and with rows and primary indexes out
+  of range (the table is fenced with canaries). It replaces an ad-hoc test
+  that lived outside the repository.
 - **Fixed: a crafted sample row.** The check that every sample row is in range
   read the same element for every row, so a stream built on purpose with a bad
   row and a matching body CRC got past it and the inverse BWT indexed its LF

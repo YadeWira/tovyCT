@@ -40,6 +40,13 @@ if [ -x "$BUILD/test_text" ]; then
   ./$BUILD/test_text -b 4096 /tmp/tvct-sample.txt
 fi
 
+# The inverse BWT kernel: both entry points, with and without sample rows,
+# sizes around the packed-table limit, and rows and primary indexes that are
+# out of range.
+if [ -x "$BUILD/test_kernels" ]; then
+  ./$BUILD/test_kernels
+fi
+
 if [ -x "$BUILD/test_hostile" ]; then
   ./$BUILD/test_hostile
 fi

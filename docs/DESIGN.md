@@ -364,8 +364,15 @@ so the decoder walks eight independent chains instead of one serial one.
 Two questions came back after 1.1: where the decode time goes, and what the
 decoder holds in memory. This section has the measurements and what was built
 from them. The numbers are on the 85 MB text corpus at 8 MiB blocks with the
-text transform on, unless a line says otherwise; the machine was shared with
-other jobs, so speeds are the best of several runs and memory is the peak RSS.
+text transform on, unless a line says otherwise. The machine was shared with
+other jobs (load 17-19 on 64 cores), so speeds are medians of interleaved runs
+and move by 10-15 % with the load; memory is the peak RSS and does not.
+
+Every target that can run on this machine was tried: the full suite on x86-64,
+32-bit x86 and AArch64 (the last under qemu), and on Windows 10 (x64),
+Windows 7 (x64) and Windows XP (x86), where the compressed streams are
+byte-identical to the Linux ones. macOS AArch64 has no runner here and is left
+to CI.
 
 ### The entropy stage: libbsc's third coder
 
@@ -379,9 +386,10 @@ Measured on the BWT output of the corpus, the stage alone:
 | adaptive | 17.08 % | 19.6 MB/s |
 | fast | 17.62 % | 87 MB/s |
 
-End to end `-f` takes the corpus from 17.35 to 17.70 % and decodes at 47.4
-instead of 29.8 MB/s on one thread (119 instead of 93 on eight); it compresses
-about 14 % faster as well.
+End to end `-f` takes the corpus from 17.35 to 17.70 % and decodes 1.35-1.6x
+faster on one thread (37 against 27 MB/s on the busy machine, 47.4 against
+29.8 on a quiet one) and 1.15-1.3x on eight (105 against 92; 119 against 93).
+It compresses about 14 % faster as well.
 
 A byte-wise replacement was measured too, because a static rANS or tANS model
 decodes faster than a bit-level coder: with order-1 and order-2 contexts over
@@ -437,9 +445,14 @@ and measured:
 
 | | `-T 1` | `-T 8` | `-T 8 -b 32` |
 |---|---|---|---|
-| original (table `malloc`ed per block) | 107.5 MB, 29.8 MB/s | 438 MB, 93 MB/s | 505 MB |
+| original (table `malloc`ed per block) | 107.5 MB, 26.4 MB/s | 443 MB, 89.2 MB/s | 506 MB |
 | new, table kept by every worker | 58.1 MB, 33.5 MB/s | 389 MB, 91 MB/s | 524 MB |
 | new, table released with the block | 57.7 MB, 28.5 MB/s | 350 MB, 91 MB/s | 457 MB |
+| new as it ships (kept at one worker) | 58 MB, 27.1 MB/s | 345 MB, 90.8 MB/s | 466 MB |
+
+The original and the shipped build were measured back to back (16 runs at one
+thread, 12 at eight); the two variants were measured earlier, on a quiet
+machine, which is why their speeds read higher.
 
 Keeping a table costs nothing at one thread (the peak is one table either
 way) and saves mapping 32 MB per block, about 5 % of decode time. With eight
@@ -457,7 +470,9 @@ stream built on purpose with a bad row and a matching body CRC made the
 inverse BWT index its table out of bounds. With the guard pages on it was a
 decode error; through the C API, where the guard is off by default, it was a
 crash. It reads `Samples[i]` now, and the kernel clamps a row that is out of
-range to 0 as a second line of defence.
+range to 0 as a second line of defence. `tests/test_kernels.c` fences the LF
+table with canaries and runs rows and primary indexes that are out of range
+through both entry points.
 
 ## 6. Licence hygiene
 
